@@ -28,7 +28,7 @@ export default function Sidebar({ isOpen, onClose, activeTab, setActiveTab }) {
           }`}
           onClick={() => setActiveTab("chat")}
         >
-          <FaComments className="mr-2" /> Assistant
+          <FaComments className="mr-2" /> Assistante
         </button>
 
         <button

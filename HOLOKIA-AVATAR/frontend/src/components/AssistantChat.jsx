@@ -26,6 +26,8 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
   const wsRef = useRef(null);             // Conserve WebSocket
   const messagesEndRef = useRef(null);    // Auto-scroll vers bas du chat
   const sampleRateRef = useRef(16000);    // Pour compatibilité STT serveur
+  const isStoppingRef = useRef(false); // Indique qu’on est en train d’arrêter
+  const workletNodeRef = useRef(null);    // Conserve AudioWorkletNode
 
   // Auto-scroll vers le dernier message
   useEffect(() => {
@@ -96,87 +98,115 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
 
   // ───────────── ENREGISTREMENT AUDIO ─────────────
   const startRecording = async () => {
+    if (recording || isProcessing) return;
+    isStoppingRef.current = false;
+
     try {
       setTranscript("");
       setResponseText("");
       setIsProcessing(true);
 
-      // Crée un AudioContext avec SR = 16kHz
-      const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+      // 1) AudioContext (16k si dispo, sinon resample côté worklet)
+      const audioContext = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: 16000,
+      });
       audioContextRef.current = audioContext;
-      sampleRateRef.current = 16000;
 
-      // Demande accès au micro
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { sampleRate: 16000, channelCount: 1 } });
+      // 2) getUserMedia (mono)
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       mediaStreamRef.current = stream;
 
+      // 3) Source + Worklet (servi depuis /public → /pcm-worklet.js)
       const source = audioContext.createMediaStreamSource(stream);
       await audioContext.audioWorklet.addModule("/pcm-worklet.js");
+
+      const inputSR = audioContext.sampleRate || 48000;
+      sampleRateRef.current = 16000;
+
       const recorderNode = new AudioWorkletNode(audioContext, "pcm-processor", {
         processorOptions: {
           sampleRate: 16000,
-          inputSampleRate: audioContext.sampleRate
-        }
+          inputSampleRate: inputSR,
+          chunkSize: 1024, // ~64ms @16k
+        },
       });
-      source.connect(recorderNode).connect(audioContext.destination);
+      workletNodeRef.current = recorderNode;
 
-      // WebSocket → STT + réponse vocale
+      // IMPORTANT : pas de connexion au destination → pas d'écho
+      source.connect(recorderNode);
+
+      // 4) WebSocket
       const ws = new WebSocket(`${WS_URL}/live_stream/user1?lang=fr&room_id=room1`);
-      wsRef.current = ws;
       ws.binaryType = "arraybuffer";
+      wsRef.current = ws;
 
       ws.onopen = () => {
+        // annonce du format au backend
         ws.send(JSON.stringify({ type: "start", sampleRate: 16000, format: "pcm16", channels: 1 }));
         setRecording(true);
         setIsProcessing(false);
       };
 
-      ws.onmessage = (event) => {
+      // Réception des messages du backend (texte + wav bytes)
+      ws.onmessage = async (event) => {
         const msg = event.data;
         if (typeof msg === "string") {
           try {
             const data = JSON.parse(msg);
-            if (data.type === "pong") {
-              console.debug("Pong reçu du serveur");
-            } else {
-              setResponseText((prev) => prev + (data.message || msg) + " ");
+            if (data.type === "pong") return;
+            // Réponse textuelle progressive (si utile)
+            if (typeof data.message === "string") {
+              setResponseText((prev) => prev + data.message + " ");
             }
-          } catch (e) {
-            // Transcription utilisateur (non affichée, mais stockée pour debug si besoin)
+          } catch {
             if (msg.startsWith("user1 (fr):")) {
               setTranscript((prev) => prev + msg.replace("user1 (fr):", "").trim() + " ");
-            }
-            // Réponse système
-            else if (msg.startsWith("Système:")) {
+            } else if (msg.startsWith("Système:")) {
               setResponseText((prev) => prev + msg.replace("Système:", "").trim() + " ");
             }
           }
         } else {
-          // Réception audio de l’assistant
+          // Blob WAV renvoyé
           const blob = new Blob([msg], { type: "audio/wav" });
           const url = URL.createObjectURL(blob);
           if (audioRef?.current) {
             audioRef.current.src = url;
-            audioRef.current.play().catch((err) => console.error("Erreur lecture audio:", err));
+            try { await audioRef.current.play(); } catch (err) { console.error("Lecture audio:", err); }
           }
         }
       };
 
       ws.onerror = (err) => {
         console.error("Erreur WebSocket:", err);
-        stopRecording();
+        safeStopRecording();
       };
 
-      ws.onclose = () => stopRecording();
-
-      // Envoi des chunks PCM
-      recorderNode.port.onmessage = (e) => {
-        if (ws.readyState === WebSocket.OPEN && e.data?.buffer) {
-          ws.send(e.data.buffer);
+      ws.onclose = () => {
+        // Évite l’appel récursif si nous fermons nous-mêmes
+        if (!isStoppingRef.current) {
+          safeStopRecording();
         }
       };
 
-      // Keep-alive ping
+      // 5) Émission des chunks PCM16 depuis le Worklet
+      recorderNode.port.onmessage = (e) => {
+        const { buffer } = e.data || {};
+        if (!buffer) return;
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(buffer);
+          } catch {}
+        }
+      };
+
+      // 6) Ping keep-alive
       wsRef.current.pingInterval = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping" }));
@@ -185,37 +215,75 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
 
     } catch (err) {
       console.error("Erreur enregistrement:", err);
-      stopRecording();
-      alert("Microphone inaccessible: " + err.message);
+      alert("Microphone inaccessible: " + (err?.message || err));
+      safeStopRecording();
     }
   };
 
-  const stopRecording = () => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "stop" }));
-      clearInterval(wsRef.current.pingInterval);
-      // On laisse le serveur fermer la connexion
-    }
-    mediaStreamRef.current?.getTracks().forEach(t => t.stop());
-    mediaStreamRef.current = null;
-    audioContextRef.current?.close();
+  // Flush Worklet + fermeture ordonnée
+  const safeStopRecording = () => {
+    if (isStoppingRef.current) return;
+    isStoppingRef.current = true;
 
-    // Ajouter uniquement la réponse de l'assistant à l'historique
+    // 1) Flush du worklet (envoie les derniers < chunk)
+    try {
+      workletNodeRef.current?.port?.postMessage({ type: "flush" });
+    } catch {}
+
+    // 2) Stop WS (si ouvert)
+    try {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: "stop" }));
+      }
+    } catch {}
+
+    try {
+      if (wsRef.current?.pingInterval) {
+        clearInterval(wsRef.current.pingInterval);
+      }
+    } catch {}
+
+    try {
+      if (wsRef.current && wsRef.current.readyState <= 1) {
+        // CONNECTING(0) / OPEN(1)
+        wsRef.current.close();
+      }
+    } catch {}
+
+    // 3) Stop tracks + close audioContext
+    try {
+      mediaStreamRef.current?.getTracks()?.forEach(t => t.stop());
+    } catch {}
+    mediaStreamRef.current = null;
+
+    try {
+      audioContextRef.current?.close();
+    } catch {}
+    audioContextRef.current = null;
+
+    // 4) Historiser la dernière réponse textuelle éventuelle
     if (responseText.trim()) {
       setMessages(prev => [
         ...prev,
-        { sender: "assistant", text: responseText.trim(), timestamp: new Date() }
+        { sender: "assistant", text: responseText.trim(), timestamp: new Date() },
       ]);
     }
 
-    // Réinitialiser les états
+    // 5) Reset états
     setRecording(false);
     setIsProcessing(false);
     setTranscript("");
     setResponseText("");
+
+    // refs
+    workletNodeRef.current = null;
+    wsRef.current = null;
   };
 
-  // Formatage heure
+  const stopRecording = () => {
+    safeStopRecording();
+  };
+
   const formatTime = (date) => date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
   // ───────────── RENDU UI ─────────────
@@ -271,13 +339,24 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
         </div>
 
         {/* Bouton micro */}
-        <button
-          onClick={recording ? stopRecording : startRecording}
-          disabled={isProcessing}
-          className={`w-16 h-16 rounded-full shadow-xl transition transform hover:scale-105 ${recording ? "bg-gradient-to-r from-blue-500 to-indigo-600 text-white" : "bg-gradient-to-r from-red-500 to-red-600 text-white"}`}
-        >
-          {recording ? <FaStop size={24} /> : (isProcessing ? <div className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" /> : <FaMicrophone size={24} />)}
-        </button>
+  <button
+    onClick={recording ? stopRecording : startRecording}
+    disabled={isProcessing}
+    className={`w-16 h-16 rounded-full shadow-xl transition transform hover:scale-105 
+      ${recording ? "bg-gradient-to-r from-blue-500 to-indigo-600 text-white" : "bg-gradient-to-r from-red-500 to-red-600 text-white"}
+      flex items-center justify-center`}
+  >
+    {recording ? (
+      <FaStop size={24} />
+    ) : (
+      isProcessing ? (
+        <div className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
+      ) : (
+        <FaMicrophone size={24} />
+      )
+    )}
+</button>
+
       </div>
     </div>
   );

@@ -16,7 +16,7 @@ export default function Header({ onMenuClick }) {
             <div className="w-10 h-10 bg-white/20 rounded-lg flex items-center justify-center mr-3">
               <div className="w-6 h-6 bg-white rounded-full" />
             </div>
-            <h1 className="text-xl font-bold">Holokia Assistant</h1>
+            <h1 className="text-xl font-bold">Holokia Assistante</h1>
           </div>
         </div>
         

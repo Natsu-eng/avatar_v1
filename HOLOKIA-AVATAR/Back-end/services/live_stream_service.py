@@ -2,7 +2,7 @@ import os
 import logging
 from fastapi.websockets import WebSocketState
 import uvicorn
-import aiohttp
+import aiohttp # type: ignore
 import tempfile
 import wave
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -190,19 +190,31 @@ async def websocket_endpoint(ws: WebSocket, user_id: str, lang: str = "fr", room
                     data = json.loads(message["text"])
                     if data.get("type") == "start":
                         logger.info(f"[Live] Début de stream pour {user_id}")
+                        
                     elif data.get("type") == "ping":
                         logger.debug(f"[Live] Ping reçu de {user_id}")
                         if ws.application_state == WebSocketState.CONNECTED:
                             await ws.send_text(json.dumps({"type": "pong"}))
+                    
                     elif data.get("type") == "stop":
                         logger.info(f"[Live] Arrêt de stream pour {user_id}")
-                        # Attend que toutes les tâches soient terminées avant de fermer
+                        # Traiter le buffer restant si pas vide (optionnel)
+                        if buffer:
+                            transcript = await call_stt(bytes(buffer), lang)
+                            buffer.clear()
+                            if transcript and ws.application_state == WebSocketState.CONNECTED:
+                                await broadcast(room_id, f"{user_id} ({lang}): {transcript}", sender=ws)
+                                task = asyncio.create_task(handle_response(transcript, lang, ws, room_id))
+                                tasks.append(task)
+
+                        # Terminer proprement
                         for task in tasks:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
                         if ws.application_state == WebSocketState.CONNECTED:
                             await ws.close()
                         return
+
                 except json.JSONDecodeError:
                     logger.error(f"[Live] Message JSON invalide de {user_id}: {message['text']}")
             else:

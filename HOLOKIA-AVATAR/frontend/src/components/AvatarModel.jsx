@@ -197,7 +197,7 @@ export default function AvatarModel({ audioRef, audioUrl, lang = "fr", ...props 
   }, []);
 
   return (
-    <group ref={group} position={[0, -0.9, 0]} dispose={null} {...props}>
+    <group ref={group} position={[0, -2.7, 0]} scale={[2, 2, 2]} dispose={null} {...props}>
       {avatarData?.scene && <primitive object={avatarData.scene} />}
     </group>
   );
