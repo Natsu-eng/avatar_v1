@@ -88,7 +88,7 @@ export default function App() {
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
               >
-                <h2 className="text-xl font-semibold mb-3 text-gray-800">Assistant Intelligent</h2>
+                <h2 className="text-xl font-semibold mb-3 text-gray-800">Assistante Intelligent</h2>
                 <div className="flex-1 min-h-0">
                   <AssistantChat
                     onAudioGenerated={handleAudioGenerated}

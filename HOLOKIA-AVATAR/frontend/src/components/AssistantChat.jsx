@@ -6,33 +6,33 @@ import { API_LLM, API_TTS, WS_URL } from "../config/api";
 
 /**
  * AssistantChat
- * - Permet de chatter en texte ou en voix avec l'assistant
- * - Compatible avec un Avatar 3D (via onAudioGenerated)
- * - Affiche l'historique des messages
+ * - Chat texte ou voix avec assistant
+ * - Détection automatique de langue (en, ar, fr) par STT
+ * - VAD avancé pour filtrer silences
+ * - Intégration audio robuste avec reconnexion WebSocket
  */
 export default function AssistantChat({ onAudioGenerated, audioRef }) {
   // ───────────── ÉTATS ─────────────
-  const [messages, setMessages] = useState([]);        // Historique complet du chat
-  const [inputText, setInputText] = useState("");      // Texte en cours de saisie
-  const [isLoading, setIsLoading] = useState(false);   // Spinner pendant envoi texte
-  const [recording, setRecording] = useState(false);   // Indique si on enregistre
-  const [transcript, setTranscript] = useState("");    // Parole de l’utilisateur transcrite (non affichée)
-  const [responseText, setResponseText] = useState(""); // Réponse partielle de l’assistant
-  const [isProcessing, setIsProcessing] = useState(false); // Chargement pendant initialisation micro
+  const [messages, setMessages] = useState([]);
+  const [inputText, setInputText] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const [responseText, setResponseText] = useState("");
+  const [isProcessing, setIsProcessing] = useState(false);
 
   // ───────────── RÉFÉRENCES ─────────────
-  const audioContextRef = useRef(null);   // Conserve AudioContext
-  const mediaStreamRef = useRef(null);    // Conserve flux micro
-  const wsRef = useRef(null);             // Conserve WebSocket
-  const messagesEndRef = useRef(null);    // Auto-scroll vers bas du chat
-  const sampleRateRef = useRef(16000);    // Pour compatibilité STT serveur
-  const isStoppingRef = useRef(false); // Indique qu’on est en train d’arrêter
-  const workletNodeRef = useRef(null);    // Conserve AudioWorkletNode
+  const audioContextRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const wsRef = useRef(null);
+  const messagesEndRef = useRef(null);
+  const isStoppingRef = useRef(false);
+  const workletNodeRef = useRef(null);
 
-  // Auto-scroll vers le dernier message
+  // Auto-scroll + cleanup on unmount
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    return () => stopRecording(); // Cleanup micro/WebSocket
+    return () => stopRecording();
   }, [messages]);
 
   // ───────────── ENVOI TEXTE ─────────────
@@ -41,54 +41,47 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
     if (!userMsg || isLoading) return;
 
     setIsLoading(true);
-    // Ajoute message utilisateur à l’historique
-    setMessages(prev => [...prev, { sender: "user", text: userMsg, timestamp: new Date() }]);
+    setMessages((prev) => [...prev, { sender: "user", text: userMsg, timestamp: new Date() }]);
     setInputText("");
 
     try {
-      // 🔹 Appel LLM
       const llmResp = await fetch(API_LLM, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: userMsg })
+        body: JSON.stringify({ text: userMsg }),
       });
       const llmData = await llmResp.json();
-      const assistantText = llmData?.response || "Je n'ai pas compris votre demande.";
-      const lang = llmData?.lang || "fr";
+      const assistantText = llmData?.response || "Je n'ai pas compris.";
+      const lang = llmData?.lang || "fr"; // Fallback fr si non fourni
 
-      // Ajoute réponse assistant dans l’historique
-      setMessages(prev => [...prev, { sender: "assistant", text: assistantText, timestamp: new Date() }]);
+      setMessages((prev) => [...prev, { sender: "assistant", text: assistantText, timestamp: new Date() }]);
 
-      // 🔹 Appel TTS
       const ttsResp = await fetch(API_TTS, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: assistantText, lang })
+        body: JSON.stringify({ text: assistantText, lang }),
       });
       const ttsData = await ttsResp.json();
       const audioUrl = ttsData?.url;
 
       if (audioUrl) {
-        // Notifie le parent (ex: Avatar 3D)
         onAudioGenerated?.(audioUrl);
-
-        // Lecture immédiate via <audio> partagé
         if (audioRef?.current) {
           audioRef.current.src = audioUrl;
           audioRef.current.crossOrigin = "anonymous";
-          try { await audioRef.current.play(); }
-          catch(err) { console.error("Erreur lecture audio:", err); }
+          await audioRef.current.play().catch((err) => {
+            console.warn("Erreur lecture audio:", err);
+          });
         }
       }
     } catch (err) {
-      console.error("Erreur LLM/TTS:", err);
-      setMessages(prev => [...prev, { sender: "assistant", text: "Erreur serveur.", timestamp: new Date() }]);
+      console.warn("Erreur LLM/TTS:", err);
+      setMessages((prev) => [...prev, { sender: "assistant", text: "Erreur serveur.", timestamp: new Date() }]);
     } finally {
       setIsLoading(false);
     }
   };
 
-  // Gestion touche "Entrée"
   const handleKeyDown = (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -106,153 +99,135 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
       setResponseText("");
       setIsProcessing(true);
 
-      // 1) AudioContext (16k si dispo, sinon resample côté worklet)
       const audioContext = new (window.AudioContext || window.webkitAudioContext)({
         sampleRate: 16000,
       });
       audioContextRef.current = audioContext;
 
-      // 2) getUserMedia (mono)
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
       mediaStreamRef.current = stream;
 
-      // 3) Source + Worklet (servi depuis /public → /pcm-worklet.js)
       const source = audioContext.createMediaStreamSource(stream);
-      await audioContext.audioWorklet.addModule("/pcm-worklet.js");
-
-      const inputSR = audioContext.sampleRate || 48000;
-      sampleRateRef.current = 16000;
-
+      await audioContext.audioWorklet.addModule("/pcm-worklet.js").catch((err) => {
+        throw new Error("Échec chargement pcm-worklet.js: " + err.message);
+      });
       const recorderNode = new AudioWorkletNode(audioContext, "pcm-processor", {
         processorOptions: {
           sampleRate: 16000,
-          inputSampleRate: inputSR,
-          chunkSize: 1024, // ~64ms @16k
+          inputSampleRate: audioContext.sampleRate,
+          chunkSize: 1024,
+          silenceThreshold: 0.01,
+          silenceWindow: 3,
         },
       });
       workletNodeRef.current = recorderNode;
-
-      // IMPORTANT : pas de connexion au destination → pas d'écho
       source.connect(recorderNode);
 
-      // 4) WebSocket
-      const ws = new WebSocket(`${WS_URL}/live_stream/user1?lang=fr&room_id=room1`);
+      const ws = new WebSocket(`${WS_URL}/live_stream/user1?room_id=room1`);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
       ws.onopen = () => {
-        // annonce du format au backend
         ws.send(JSON.stringify({ type: "start", sampleRate: 16000, format: "pcm16", channels: 1 }));
         setRecording(true);
         setIsProcessing(false);
       };
 
-      // Réception des messages du backend (texte + wav bytes)
       ws.onmessage = async (event) => {
         const msg = event.data;
+        console.log("WebSocket message:", msg); // Log pour débogage
         if (typeof msg === "string") {
-          try {
-            const data = JSON.parse(msg);
-            if (data.type === "pong") return;
-            // Réponse textuelle progressive (si utile)
-            if (typeof data.message === "string") {
-              setResponseText((prev) => prev + data.message + " ");
+          const langRegex = /user1\((fr|en|ar)\): (.+)/;
+          const match = msg.match(langRegex);
+          if (match) {
+            const trans = match[2].trim();
+            if (trans) {
+              setTranscript((prev) => prev + trans + " ");
+              setMessages((prev) => [...prev, { sender: "user", text: trans, timestamp: new Date() }]);
             }
-          } catch {
-            if (msg.startsWith("user1 (fr):")) {
-              setTranscript((prev) => prev + msg.replace("user1 (fr):", "").trim() + " ");
-            } else if (msg.startsWith("Système:")) {
-              setResponseText((prev) => prev + msg.replace("Système:", "").trim() + " ");
+          } else if (msg.startsWith("Système: ")) {
+            const resp = msg.replace("Système: ", "").trim();
+            if (resp) {
+              setResponseText((prev) => prev + resp + " ");
+              setMessages((prev) => [...prev, { sender: "assistant", text: resp, timestamp: new Date() }]);
             }
+          } else {
+            try {
+              const data = JSON.parse(msg);
+              if (data.type === "pong") return;
+              if (data.type === "stopped") {
+                safeStopRecording();
+                return;
+              }
+              if (data.message?.trim()) {
+                setResponseText((prev) => prev + data.message + " ");
+                setMessages((prev) => [...prev, { sender: "assistant", text: data.message.trim(), timestamp: new Date() }]);
+              }
+            } catch {}
           }
-        } else {
-          // Blob WAV renvoyé
-          const blob = new Blob([msg], { type: "audio/wav" });
+        } else if (msg instanceof ArrayBuffer || msg instanceof Blob) {
+          const blob = msg instanceof Blob ? msg : new Blob([msg], { type: "audio/wav" });
           const url = URL.createObjectURL(blob);
           if (audioRef?.current) {
             audioRef.current.src = url;
-            try { await audioRef.current.play(); } catch (err) { console.error("Lecture audio:", err); }
+            await audioRef.current.play().catch((err) => {
+              console.warn("Erreur lecture audio:", err);
+            });
           }
         }
       };
 
-      ws.onerror = (err) => {
-        console.error("Erreur WebSocket:", err);
+      ws.onclose = (e) => {
+        if (!isStoppingRef.current && e.code !== 1000) {
+          setTimeout(startRecording, 1000);
+        }
         safeStopRecording();
       };
 
-      ws.onclose = () => {
-        // Évite l’appel récursif si nous fermons nous-mêmes
-        if (!isStoppingRef.current) {
-          safeStopRecording();
-        }
+      ws.onerror = (err) => {
+        console.warn("Erreur WebSocket:", err);
+        safeStopRecording();
       };
 
-      // 5) Émission des chunks PCM16 depuis le Worklet
       recorderNode.port.onmessage = (e) => {
         const { buffer } = e.data || {};
-        if (!buffer) return;
-        if (ws.readyState === WebSocket.OPEN) {
-          try {
-            ws.send(buffer);
-          } catch {}
+        if (buffer && ws.readyState === WebSocket.OPEN && !isStoppingRef.current) {
+          ws.send(buffer);
         }
       };
 
-      // 6) Ping keep-alive
       wsRef.current.pingInterval = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping" }));
         }
-      }, 25000);
-
+      }, 20000);
     } catch (err) {
-      console.error("Erreur enregistrement:", err);
-      alert("Microphone inaccessible: " + (err?.message || err));
+      console.warn("Erreur enregistrement:", err);
+      alert("Micro inaccessible: " + (err?.message || "Erreur inconnue"));
       safeStopRecording();
     }
   };
 
-  // Flush Worklet + fermeture ordonnée
   const safeStopRecording = () => {
     if (isStoppingRef.current) return;
     isStoppingRef.current = true;
 
-    // 1) Flush du worklet (envoie les derniers < chunk)
     try {
       workletNodeRef.current?.port?.postMessage({ type: "flush" });
     } catch {}
 
-    // 2) Stop WS (si ouvert)
     try {
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: "stop" }));
       }
     } catch {}
 
-    try {
-      if (wsRef.current?.pingInterval) {
-        clearInterval(wsRef.current.pingInterval);
-      }
-    } catch {}
+    if (wsRef.current?.pingInterval) clearInterval(wsRef.current.pingInterval);
 
     try {
-      if (wsRef.current && wsRef.current.readyState <= 1) {
-        // CONNECTING(0) / OPEN(1)
-        wsRef.current.close();
-      }
-    } catch {}
-
-    // 3) Stop tracks + close audioContext
-    try {
-      mediaStreamRef.current?.getTracks()?.forEach(t => t.stop());
+      mediaStreamRef.current?.getTracks()?.forEach((t) => t.stop());
     } catch {}
     mediaStreamRef.current = null;
 
@@ -261,35 +236,31 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
     } catch {}
     audioContextRef.current = null;
 
-    // 4) Historiser la dernière réponse textuelle éventuelle
-    if (responseText.trim()) {
-      setMessages(prev => [
-        ...prev,
-        { sender: "assistant", text: responseText.trim(), timestamp: new Date() },
-      ]);
+    // Ajouter transcript uniquement si non déjà affiché
+    if (transcript.trim() && !messages.some((msg) => msg.sender === "user" && msg.text === transcript.trim())) {
+      setMessages((prev) => [...prev, { sender: "user", text: transcript.trim(), timestamp: new Date() }]);
     }
 
-    // 5) Reset états
     setRecording(false);
     setIsProcessing(false);
     setTranscript("");
     setResponseText("");
 
-    // refs
     workletNodeRef.current = null;
     wsRef.current = null;
   };
 
   const stopRecording = () => {
-    safeStopRecording();
+    // Ne pas appeler safeStopRecording directement, attendre "stopped"
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "stop" }));
+    }
   };
 
   const formatTime = (date) => date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-  // ───────────── RENDU UI ─────────────
   return (
     <div className="flex flex-col h-full">
-      {/* Zone messages */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3 bg-gray-50/50 rounded-2xl shadow-inner">
         <AnimatePresence initial={false}>
           {messages.map((msg, idx) => (
@@ -301,14 +272,22 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
               className={`flex flex-col ${msg.sender === "user" ? "items-end" : "items-start"}`}
             >
               <div className="flex items-center mb-1">
-                <div className={`w-8 h-8 rounded-full flex items-center justify-center mr-2 ${msg.sender === "user" ? "bg-blue-100 text-blue-600" : "bg-indigo-100 text-indigo-600"}`}>
+                <div
+                  className={`w-8 h-8 rounded-full flex items-center justify-center mr-2 ${
+                    msg.sender === "user" ? "bg-blue-100 text-blue-600" : "bg-indigo-100 text-indigo-600"
+                  }`}
+                >
                   {msg.sender === "user" ? <FiUser size={16} /> : <div className="w-4 h-4 bg-indigo-600 rounded-full" />}
                 </div>
                 <span className="text-xs text-gray-500">
                   {msg.sender === "user" ? "Vous" : "Assistant"} • {formatTime(msg.timestamp)}
                 </span>
               </div>
-              <div className={`p-4 rounded-2xl max-w-[85%] shadow-md ${msg.sender === "user" ? "bg-blue-500 text-white" : "bg-white text-gray-800"}`}>
+              <div
+                className={`p-4 rounded-2xl max-w-[85%] shadow-md ${
+                  msg.sender === "user" ? "bg-blue-500 text-white" : "bg-white text-gray-800"
+                }`}
+              >
                 {msg.text}
               </div>
             </motion.div>
@@ -317,7 +296,6 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
         <div ref={messagesEndRef} />
       </div>
 
-      {/* Input texte + micro */}
       <div className="flex items-center space-x-2 mt-3">
         <div className="flex-1 flex bg-white/80 backdrop-blur-sm rounded-xl border border-gray-200 overflow-hidden">
           <input
@@ -325,38 +303,46 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
             className="flex-1 px-4 py-3 focus:outline-none bg-transparent"
             placeholder="Écrivez votre message..."
             value={inputText}
-            onChange={e => setInputText(e.target.value)}
+            onChange={(e) => setInputText(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={isLoading || recording}
           />
           <button
-            className={`flex items-center justify-center w-14 transition-colors ${isLoading || !inputText.trim() ? "bg-gray-300 text-gray-500" : "bg-gradient-to-r from-blue-500 to-indigo-600 text-white hover:from-blue-600 hover:to-indigo-700"}`}
+            className={`flex items-center justify-center w-14 transition-colors ${
+              isLoading || !inputText.trim()
+                ? "bg-gray-300 text-gray-500"
+                : "bg-gradient-to-r from-blue-500 to-indigo-600 text-white hover:from-blue-600 hover:to-indigo-700"
+            }`}
             onClick={sendMessage}
             disabled={isLoading || !inputText.trim() || recording}
           >
-            {isLoading ? <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" /> : <FiSend size={20} />}
+            {isLoading ? (
+              <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+            ) : (
+              <FiSend size={20} />
+            )}
           </button>
         </div>
 
-        {/* Bouton micro */}
-  <button
-    onClick={recording ? stopRecording : startRecording}
-    disabled={isProcessing}
-    className={`w-16 h-16 rounded-full shadow-xl transition transform hover:scale-105 
-      ${recording ? "bg-gradient-to-r from-blue-500 to-indigo-600 text-white" : "bg-gradient-to-r from-red-500 to-red-600 text-white"}
-      flex items-center justify-center`}
-  >
-    {recording ? (
-      <FaStop size={24} />
-    ) : (
-      isProcessing ? (
-        <div className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
-      ) : (
-        <FaMicrophone size={24} />
-      )
-    )}
-</button>
-
+        <button
+          onClick={recording ? stopRecording : startRecording}
+          disabled={isProcessing}
+          className={`w-16 h-16 rounded-full shadow-xl transition transform hover:scale-105 
+            ${
+              recording
+                ? "bg-gradient-to-r from-blue-500 to-indigo-600 text-white"
+                : "bg-gradient-to-r from-red-500 to-red-600 text-white"
+            }
+            flex items-center justify-center`}
+        >
+          {recording ? (
+            <FaStop size={24} />
+          ) : isProcessing ? (
+            <div className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
+          ) : (
+            <FaMicrophone size={24} />
+          )}
+        </button>
       </div>
     </div>
   );

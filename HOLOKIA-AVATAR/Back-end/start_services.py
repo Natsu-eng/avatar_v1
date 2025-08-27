@@ -45,7 +45,7 @@ SERVICES = {
     "STT": {"script": "services/stt_service.py", "port": 5001, "prefix": "[STT]"},
     "LLM": {"script": "services/llm_service.py", "port": 5002, "prefix": "[LLM]"},
     "LiveStream": {"script": "services/live_stream_service.py", "port": 5003, "prefix": "[Live]"},
-    "Backend": {"script": os.path.join(BASE_DIR, "app/main.py"), "port": int(os.getenv("PORT", 8000)), "prefix": "[Backend]"}
+    # "Backend": {"script": os.path.join(BASE_DIR, "app/main.py"), "port": int(os.getenv("PORT", 8000)), "prefix": "[Backend]"}
 }
 
 processes = {}
@@ -79,8 +79,8 @@ def start_service(name, info):
     service_logger = create_service_logger(name)
     
     # Ajuster PYTHONPATH
-    env = os.environ.copy()
-    env["PYTHONPATH"] = f"{BASE_DIR};{os.path.dirname(script)};{env.get('PYTHONPATH','')}"
+    #env = os.environ.copy()
+    #env["PYTHONPATH"] = f"{BASE_DIR};{os.path.dirname(script)};{env.get('PYTHONPATH','')}"
     
     service_logger.info(f"{prefix} 🚀 Démarrage du service sur le port {port} ...")
     
@@ -90,7 +90,7 @@ def start_service(name, info):
         stderr=subprocess.STDOUT,
         bufsize=1,
         universal_newlines=True,
-        env=env
+        #env=env
     )
     
     def stream_output(p, logger, prefix):
