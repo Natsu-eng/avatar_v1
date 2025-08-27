@@ -6,6 +6,7 @@ from faster_whisper import WhisperModel
 from tempfile import NamedTemporaryFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydub import AudioSegment
+from langdetect import detect, DetectorFactory, LangDetectException
 
 # Configuration du logger
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -33,6 +34,38 @@ SAMPLE_RATE = 16000  # Hz, 16-bit mono
 # Initialisation du modèle Whisper
 logger.info(f"Chargement du modèle Faster-Whisper ({MODEL_SIZE})")
 model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
+
+# Rendre langdetect plus stable
+DetectorFactory.seed = 0
+
+# Correction langues fréquentes
+EN_WORDS = {"hi", "hello", "hey", "ok", "thanks", "bye", "yes", "no"}
+AR_WORDS = {"salam", "salaam", "marhaban", "مرحبا", "سلام", "شكرا", "أهلا"}
+
+def validate_language(transcript: str, whisper_lang: str, probability: float) -> str:
+    """Valide ou corrige la langue détectée par Whisper avec langdetect."""
+    if not transcript.strip():
+        return whisper_lang or "fr"
+
+    try:
+        detected_lang = detect(transcript)
+    except LangDetectException:
+        return whisper_lang or "fr"
+
+    # Normalisation et correction
+    text_lower = transcript.lower().strip()
+    if text_lower in EN_WORDS:
+        return "en"
+    if text_lower in AR_WORDS:
+        return "ar"
+
+    # Si probabilité faible (<0.9) et langdetect donne une langue différente, préférer langdetect
+    if probability < 0.9 and detected_lang in {"fr", "en", "ar"}:
+        logger.debug(f"Langue corrigée par langdetect: {whisper_lang} -> {detected_lang}")
+        return detected_lang
+
+    # Sinon, garder la langue de Whisper
+    return whisper_lang or "fr"
 
 @app.post("/transcribe")
 async def transcribe_audio(file: UploadFile = File(...), language: str = None):
@@ -81,8 +114,10 @@ async def transcribe_audio(file: UploadFile = File(...), language: str = None):
         segments, info = model.transcribe(wav_path, language=language if language else None)
         transcript = " ".join([s.text.strip() for s in segments if s.text.strip()])
 
-        detected_lang = language or info.language
-        logger.info(f"Langue: {detected_lang}, Transcript: '{transcript}'")
+        # Validation de la langue
+        detected_lang = language or validate_language(transcript, info.language, info.language_probability)
+        logger.info(f"Langue détectée: {info.language}, Probabilité: {info.language_probability:.2f}, Langue finale: {detected_lang}")
+        logger.info(f"Transcript: '{transcript}'")
 
         return {
             "transcript": transcript,
