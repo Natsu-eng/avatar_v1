@@ -79,3 +79,5 @@ typer
 win_unicode_console
 omegaconf
 aiohttp
+
+langgraph

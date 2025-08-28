@@ -1,3 +1,4 @@
+import tempfile
 from fastapi import FastAPI, UploadFile, File, HTTPException
 import logging
 import os
@@ -7,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydub import AudioSegment
 from langdetect import detect, DetectorFactory, LangDetectException
+import glob
 
 # Configuration du logger
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -30,6 +32,7 @@ MODEL_SIZE = "small"  # Léger et rapide
 MIN_AUDIO_SIZE = 1024  # Bytes (~0.03s à 16kHz)
 MIN_AUDIO_DURATION = 0.75  # Sec min pour traitement
 SAMPLE_RATE = 16000  # Hz, 16-bit mono
+MAX_TEMP_FILES = 1000  # Limite de fichiers temporaires
 
 # Initialisation du modèle Whisper
 logger.info(f"Chargement du modèle Faster-Whisper ({MODEL_SIZE})")
@@ -64,8 +67,20 @@ def validate_language(transcript: str, whisper_lang: str, probability: float) ->
         logger.debug(f"Langue corrigée par langdetect: {whisper_lang} -> {detected_lang}")
         return detected_lang
 
-    # Sinon, garder la langue de Whisper
+    # Sinon, on garde la langue de Whisper
     return whisper_lang or "fr"
+
+def clean_temp_files():
+    """Supprime les fichiers temporaires excédentaires."""
+    temp_files = glob.glob(f"{tempfile.gettempdir()}/*.wav")
+    if len(temp_files) > MAX_TEMP_FILES:
+        temp_files.sort(key=os.path.getmtime)
+        for file in temp_files[:-MAX_TEMP_FILES]:
+            try:
+                os.unlink(file)
+                logger.info(f"Fichier temporaire supprimé: {file}")
+            except Exception as e:
+                logger.warning(f"Erreur lors de la suppression de {file}: {e}")
 
 @app.post("/transcribe")
 async def transcribe_audio(file: UploadFile = File(...), language: str = None):
@@ -78,6 +93,9 @@ async def transcribe_audio(file: UploadFile = File(...), language: str = None):
 
     temp_audio_path = None
     try:
+        # Nettoie les fichiers temporaires si nécessaire
+        clean_temp_files()
+
         # Sauvegarde temporaire
         suffix = os.path.splitext(file.filename)[1].lower()
         content = await file.read()
@@ -138,6 +156,11 @@ async def transcribe_audio(file: UploadFile = File(...), language: str = None):
                 os.unlink(wav_path)
         except Exception as e:
             logger.warning(f"Erreur nettoyage fichiers: {e}")
+
+@app.get("/health")
+async def health_check():
+    """Vérifie l’état du service."""
+    return {"status": "ok", "service": "stt"}
 
 def run_service():
     """Lance le service STT."""

@@ -2,17 +2,10 @@ import React, { useState, useEffect, useRef } from "react";
 import { FiSend, FiUser } from "react-icons/fi";
 import { FaMicrophone, FaStop } from "react-icons/fa";
 import { motion, AnimatePresence } from "framer-motion";
+import { v4 as uuidv4 } from "uuid";
 import { API_LLM, API_TTS, WS_URL } from "../config/api";
 
-/**
- * AssistantChat
- * - Chat texte ou voix avec assistant
- * - Détection automatique de langue (en, ar, fr) par STT
- * - VAD avancé pour filtrer silences
- * - Intégration audio robuste avec reconnexion WebSocket
- */
 export default function AssistantChat({ onAudioGenerated, audioRef }) {
-  // ───────────── ÉTATS ─────────────
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -20,8 +13,9 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
   const [transcript, setTranscript] = useState("");
   const [responseText, setResponseText] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
+  const [history, setHistory] = useState([]);
+  const [userId] = useState(uuidv4());
 
-  // ───────────── RÉFÉRENCES ─────────────
   const audioContextRef = useRef(null);
   const mediaStreamRef = useRef(null);
   const wsRef = useRef(null);
@@ -29,13 +23,11 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
   const isStoppingRef = useRef(false);
   const workletNodeRef = useRef(null);
 
-  // Auto-scroll + cleanup on unmount
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     return () => stopRecording();
   }, [messages]);
 
-  // ───────────── ENVOI TEXTE ─────────────
   const sendMessage = async () => {
     const userMsg = inputText.trim();
     if (!userMsg || isLoading) return;
@@ -45,16 +37,28 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
     setInputText("");
 
     try {
+      const updatedHistory = [...history, { role: "user", content: userMsg }];
+
       const llmResp = await fetch(API_LLM, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: userMsg }),
+        body: JSON.stringify({ text: userMsg, user_id: userId, history: updatedHistory }),
       });
       const llmData = await llmResp.json();
+
+      if (!llmResp.ok) {
+        throw new Error(llmData.detail || "Erreur serveur LLM");
+      }
+
       const assistantText = llmData?.response || "Je n'ai pas compris.";
-      const lang = llmData?.lang || "fr"; // Fallback fr si non fourni
+      const lang = llmData?.lang || "fr";
+      const newHistory = llmData?.history || updatedHistory;
+
+      console.log("Requête texte envoyée:", { text: userMsg, user_id: userId, history: updatedHistory });
+      console.log("Réponse LLM reçue:", llmData);
 
       setMessages((prev) => [...prev, { sender: "assistant", text: assistantText, timestamp: new Date() }]);
+      setHistory(newHistory);
 
       const ttsResp = await fetch(API_TTS, {
         method: "POST",
@@ -89,7 +93,6 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
     }
   };
 
-  // ───────────── ENREGISTREMENT AUDIO ─────────────
   const startRecording = async () => {
     if (recording || isProcessing) return;
     isStoppingRef.current = false;
@@ -125,7 +128,7 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
       workletNodeRef.current = recorderNode;
       source.connect(recorderNode);
 
-      const ws = new WebSocket(`${WS_URL}/live_stream/user1?room_id=room1`);
+      const ws = new WebSocket(`${WS_URL}/live_stream/${userId}?room_id=room1`);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
@@ -137,21 +140,23 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
 
       ws.onmessage = async (event) => {
         const msg = event.data;
-        console.log("WebSocket message:", msg); // Log pour débogage
+        console.log("WebSocket message:", msg);
         if (typeof msg === "string") {
-          const langRegex = /user1\((fr|en|ar)\): (.+)/;
+          const langRegex = new RegExp(`${userId}\\((fr|en|ar)\\): (.+)`);
           const match = msg.match(langRegex);
           if (match) {
             const trans = match[2].trim();
             if (trans) {
               setTranscript((prev) => prev + trans + " ");
               setMessages((prev) => [...prev, { sender: "user", text: trans, timestamp: new Date() }]);
+              setHistory((prev) => [...prev, { role: "user", content: trans }]);
             }
           } else if (msg.startsWith("Système: ")) {
             const resp = msg.replace("Système: ", "").trim();
             if (resp) {
               setResponseText((prev) => prev + resp + " ");
               setMessages((prev) => [...prev, { sender: "assistant", text: resp, timestamp: new Date() }]);
+              setHistory((prev) => [...prev, { role: "assistant", content: resp }]);
             }
           } else {
             try {
@@ -161,9 +166,14 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
                 safeStopRecording();
                 return;
               }
-              if (data.message?.trim()) {
+              if (data.type === "error" && data.message?.trim()) {
+                alert(data.message); // Afficher l'erreur dans une alerte
+                setMessages((prev) => [...prev, { sender: "assistant", text: data.message.trim(), timestamp: new Date() }]);
+                setHistory((prev) => [...prev, { role: "assistant", content: data.message.trim() }]);
+              } else if (data.message?.trim()) {
                 setResponseText((prev) => prev + data.message + " ");
                 setMessages((prev) => [...prev, { sender: "assistant", text: data.message.trim(), timestamp: new Date() }]);
+                setHistory((prev) => [...prev, { role: "assistant", content: data.message.trim() }]);
               }
             } catch {}
           }
@@ -236,9 +246,9 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
     } catch {}
     audioContextRef.current = null;
 
-    // Ajouter transcript uniquement si non déjà affiché
     if (transcript.trim() && !messages.some((msg) => msg.sender === "user" && msg.text === transcript.trim())) {
       setMessages((prev) => [...prev, { sender: "user", text: transcript.trim(), timestamp: new Date() }]);
+      setHistory((prev) => [...prev, { role: "user", content: transcript.trim() }]);
     }
 
     setRecording(false);
@@ -251,7 +261,6 @@ export default function AssistantChat({ onAudioGenerated, audioRef }) {
   };
 
   const stopRecording = () => {
-    // Ne pas appeler safeStopRecording directement, attendre "stopped"
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "stop" }));
     }
